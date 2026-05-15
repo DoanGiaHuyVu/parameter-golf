@@ -547,6 +547,10 @@ class CausalSelfAttention(nn.Module):
         q = torch.cat([q_rot, q[..., rd:]], dim=-1)
         k = torch.cat([k_rot, k[..., rd:]], dim=-1)
         q = q * self.q_gain.to(dtype=q.dtype)[None, :, None, None]
+        if self.num_kv_heads != self.num_heads:
+            num_groups = self.num_heads // self.num_kv_heads
+            k = k.repeat_interleave(num_groups, dim=1)
+            v = v.repeat_interleave(num_groups, dim=1)
         y = F.scaled_dot_product_attention(
             q, k, v,
             attn_mask=None,
@@ -1080,13 +1084,22 @@ def main() -> None:
     if base_model.skip_weights.numel() > 0:
         scalar_params.append(base_model.skip_weights)
 
-    # KLOpt for 2D matrix params
+    # KLOpt for all params
+    token_lr = args.tied_embed_lr if args.tie_embeddings else args.embed_lr
+    
+    param_groups = [
+        {"params": matrix_params, "lr": args.matrix_lr, "base_lr": args.matrix_lr},
+        {"params": [base_model.tok_emb.weight], "lr": token_lr, "base_lr": token_lr},
+        {"params": scalar_params, "lr": args.scalar_lr, "base_lr": args.scalar_lr},
+    ]
+    if hasattr(base_model, 'lm_head') and base_model.lm_head is not None:
+        param_groups.append({"params": [base_model.lm_head.weight], "lr": args.head_lr, "base_lr": args.head_lr})
+
     kl_optimizer = KLOpt(
-        matrix_params,
-        lr=args.matrix_lr,
+        param_groups,
         betas=(args.beta1, args.beta2),
         eps=args.adam_eps,
-        weight_decay=0.0,  # Muon also has no WD; keep parity
+        weight_decay=0.0,  # Keep parity
         precondition_frequency=10,
         using_klsoap=False,  # KL-Shampoo mode
         using_clamping=True,
@@ -1094,61 +1107,21 @@ def main() -> None:
         cast_dtype=torch.bfloat16,
     )
 
-    # Adam for tied embedding
-    token_lr = args.tied_embed_lr if args.tie_embeddings else args.embed_lr
-    optimizer_tok = torch.optim.Adam(
-        [{"params": [base_model.tok_emb.weight], "lr": token_lr, "base_lr": token_lr}],
-        betas=(args.beta1, args.beta2),
-        eps=args.adam_eps,
-        fused=True,
-    )
-
-    # Adam for scalars
-    optimizer_scalar = torch.optim.Adam(
-        [{"params": scalar_params, "lr": args.scalar_lr, "base_lr": args.scalar_lr}],
-        betas=(args.beta1, args.beta2),
-        eps=args.adam_eps,
-        fused=True,
-    )
-
-    # Adam for untied head (if exists)
-    optimizer_head = None
-    if hasattr(base_model, 'lm_head') and base_model.lm_head is not None:
-        optimizer_head = torch.optim.Adam(
-            [{"params": [base_model.lm_head.weight], "lr": args.head_lr, "base_lr": args.head_lr}],
-            betas=(args.beta1, args.beta2),
-            eps=args.adam_eps,
-            fused=True,
-        )
-
-    _adam_optimizers = [optimizer_tok, optimizer_scalar]
-    if optimizer_head is not None:
-        _adam_optimizers.append(optimizer_head)
-
     class _OptWrapper:
-        """Wraps KLOpt + Adam optimizers to match the opt.step(step, lr_mul) interface."""
+        """Wraps KLOpt to match the opt.step(step, lr_mul) interface."""
         def __init__(self):
             self.matrix_param_names = matrix_param_names
 
         def zero_grad(self):
             kl_optimizer.zero_grad(set_to_none=True)
-            for adam_opt in _adam_optimizers:
-                adam_opt.zero_grad(set_to_none=True)
 
         def step(self, step: int, lr_mul: float):
-            # Scale LR for KLOpt
+            # Scale LR for all groups
             for group in kl_optimizer.param_groups:
-                group["lr"] = args.matrix_lr * lr_mul
+                group["lr"] = group["base_lr"] * lr_mul
 
-            # Scale LR for Adam optimizers
-            for adam_opt in _adam_optimizers:
-                for group in adam_opt.param_groups:
-                    group["lr"] = group["base_lr"] * lr_mul
-
-            # Step all optimizers
+            # Step the optimizer
             kl_optimizer.step()
-            for adam_opt in _adam_optimizers:
-                adam_opt.step()
 
     opt = _OptWrapper()
 
@@ -1210,8 +1183,7 @@ def main() -> None:
             if args.warmup_steps <= 20 or (warmup_step + 1) % 10 == 0 or warmup_step + 1 == args.warmup_steps:
                 log0(f"warmup_step:{warmup_step + 1}/{args.warmup_steps}")
         base_model.load_state_dict(initial_model_state, strict=True)
-        # Re-create optimizer and EMA with fresh state after restoring initial weights
-        # Rebuild KLOpt + Adam wrapper (same setup as above)
+        # Rebuild KLOpt wrapper (same setup as above)
         matrix_params_new = [
             p for name, p in base_model.blocks.named_parameters()
             if (p.ndim == 2
@@ -1225,9 +1197,16 @@ def main() -> None:
         if base_model.skip_weights.numel() > 0:
             scalar_params_new.append(base_model.skip_weights)
 
+        param_groups_new = [
+            {"params": matrix_params_new, "lr": args.matrix_lr, "base_lr": args.matrix_lr},
+            {"params": [base_model.tok_emb.weight], "lr": token_lr, "base_lr": token_lr},
+            {"params": scalar_params_new, "lr": args.scalar_lr, "base_lr": args.scalar_lr},
+        ]
+        if hasattr(base_model, 'lm_head') and base_model.lm_head is not None:
+            param_groups_new.append({"params": [base_model.lm_head.weight], "lr": args.head_lr, "base_lr": args.head_lr})
+
         kl_optimizer = KLOpt(
-            matrix_params_new,
-            lr=args.matrix_lr,
+            param_groups_new,
             betas=(args.beta1, args.beta2),
             eps=args.adam_eps,
             weight_decay=0.0,
@@ -1237,23 +1216,6 @@ def main() -> None:
             max_clamp_value=4000,
             cast_dtype=torch.bfloat16,
         )
-        optimizer_tok = torch.optim.Adam(
-            [{"params": [base_model.tok_emb.weight], "lr": token_lr, "base_lr": token_lr}],
-            betas=(args.beta1, args.beta2), eps=args.adam_eps, fused=True,
-        )
-        optimizer_scalar = torch.optim.Adam(
-            [{"params": scalar_params_new, "lr": args.scalar_lr, "base_lr": args.scalar_lr}],
-            betas=(args.beta1, args.beta2), eps=args.adam_eps, fused=True,
-        )
-        optimizer_head = None
-        if hasattr(base_model, 'lm_head') and base_model.lm_head is not None:
-            optimizer_head = torch.optim.Adam(
-                [{"params": [base_model.lm_head.weight], "lr": args.head_lr, "base_lr": args.head_lr}],
-                betas=(args.beta1, args.beta2), eps=args.adam_eps, fused=True,
-            )
-        _adam_optimizers = [optimizer_tok, optimizer_scalar]
-        if optimizer_head is not None:
-            _adam_optimizers.append(optimizer_head)
         opt = _OptWrapper()
         if ema is not None:
             ema = EMA(base_model, args.ema_decay, device)

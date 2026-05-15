@@ -286,6 +286,27 @@ class KLOpt(torch.optim.Optimizer):
                 
                 state["step"] += 1
 
+                if grad.dim() == 1:
+                    exp_avg = state["exp_avg"]
+                    exp_avg_sq = state["exp_avg_sq"]
+                    beta1, beta2 = group["betas"]
+                    
+                    exp_avg.lerp_(grad, 1.0 - beta1)
+                    exp_avg_sq.lerp_(grad.square(), 1.0 - beta2)
+                    
+                    denom = exp_avg_sq.sqrt().add_(group["eps"])
+                    norm_grad = exp_avg / denom
+                    
+                    if group["normalize_grads"]:
+                        norm_grad = norm_grad / (1e-30+torch.mean(norm_grad**2)**0.5)
+                    
+                    step_size = group["lr"]
+                    p.add_(norm_grad.view(p.shape), alpha=-step_size)
+                    
+                    if group["weight_decay"] > 0.0:
+                        p.add_(p, alpha=(-group["lr"] * group["weight_decay"]))
+                    continue
+
                 if self.using_klsoap:
                     norm_grad = self.klsoap_update(state, grad, group["betas"][0], group["betas"][1], group['eps'])
                 else:
