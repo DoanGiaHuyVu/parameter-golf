@@ -271,7 +271,7 @@ class KLOpt(torch.optim.Optimizer):
                 if "exp_avg" not in state:
                     # Exponential moving average of gradient values
                     state["exp_avg"] = torch.zeros_like(grad)
-                    if self.using_klsoap:
+                    if self.using_klsoap or grad.dim() == 1:
                         state["exp_avg_sq"] = torch.zeros_like(grad)
 
                 if 'Q' not in state:
@@ -281,7 +281,11 @@ class KLOpt(torch.optim.Optimizer):
                         precondition_frequency=group['precondition_frequency'],
                         shampoo_beta=(group['shampoo_beta'] if group['shampoo_beta'] >= 0 else group["betas"][1]),
                     )
-                    self.update_preconditioner(grad, state)
+                    if grad.dim() > 1:
+                        self.update_preconditioner(grad, state)
+                    else:
+                        state['Q'] = [] # mark as initialized for 1D gradients
+                        
                     continue # first step is skipped so that we never use the current gradients in the projection.
                 
                 state["step"] += 1
