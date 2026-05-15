@@ -1145,7 +1145,7 @@ def main() -> None:
         f"max_wallclock_seconds:{args.max_wallclock_seconds:.3f}"
     )
     log0(
-        f"optimizer:kl_shampoo+adamw matrix_params:{len(opt.matrix_param_names)} "
+        f"optimizer:kl_shampoo matrix_params:{len(opt.matrix_param_names)} "
         f"weight_decay:{args.weight_decay} ema_decay:{args.ema_decay} "
         f"grad_clip_norm:{args.grad_clip_norm}"
     )
